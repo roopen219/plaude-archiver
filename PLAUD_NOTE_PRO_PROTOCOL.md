@@ -77,7 +77,7 @@ The advertisement says protocol 20 in bytes 18-19 of manufacturer data `0x005D` 
 
 Two values come from the Plaud cloud. Both need the **user token** (`typ: UT`; on web.plaud.ai it is the `pld_ut` cookie), not the workspace token, plus the request header `X-Encrypt-Response: 1`. Use the regional host: the API answers `status -302` with the right domain (for me `https://api-apse1.plaud.ai`).
 - `POST /device-app/device/sn-sign` with `{"sns": ["<serial>"]}` → `data.signature[serial]`: base64, 256 bytes.
-- `POST /device-app/e2ee/gen_key` with `{}` → `data.private_key_base64` / `public_key_base64`: base64 of PEM text, RSA-2048. The app calls this only when it has no saved key. I don't know whether the server makes a new pair on each call.
+- `POST /device-app/e2ee/gen_key` with `{}` → `data.private_key_base64` / `public_key_base64`: base64 of PEM text, RSA-2048. The app calls this only when it has no saved key. **The server returns the same pair on every call** for the same account: two consecutive calls on 2027-01-01 returned an identical key (RSA-2048, PKCS#8 private / SPKI public). `sn-sign` is equally static: a refetch returned the same 256-byte signature, and the device re-accepted a signature fetched the day before.
 
 Unlock flow (`ih2.t`, `zf2`, `e03`), before the normal handshake:
 1. Send the signature as `[0xFE10 u16][total u8][index u8][<= 100 bytes]` chunks, raw (no `0x01` prefix).
@@ -91,6 +91,29 @@ Observed on my device:
 - Session list response `011a00 b19cdb6a 0000 0000`: the device echoes the timestamp in bytes 3-6, so the total is in bytes 7-8.
 - Unrequested responses `010900005d` (cmd 9, probably battery, `0x5d` = 93) and `018d0000000000` (cmd 141).
 - Download of a 34,816-byte test recording: data packets arrived in order up to the end marker (code 1), then tail `011d00 f49ddb6a ffff` (CRC field `0xFFFF`).
+
+### Depair and rebind (cmd 5) — tested on a Note Pro, protocol 20
+
+Not in the APK notes above, so recorded here because it is the only way to move a Note Pro to
+another account (the official SDK's "unbind" is a cloud unbind plus a BLE depair).
+
+Request: `[type 1][cmd 5][clear u8]`, sent **encrypted** once the protocol-20 session is up.
+It is accepted both **before** the handshake (right after the RSA key exchange, no bind token
+needed) and after it.
+
+- `clear = 0`: clears the binding (stored bind token and user RSA key) and settings, keeps
+  recordings. `clear = 1`: erases all data (afterwards: 0 recordings, full capacity free).
+- About 5 s after cmd 5 the device drops the link and reboots; it advertises again with the
+  same serial and protocol 20.
+- The next key exchange accepts the same sn-sign and public key — the device answers `0xFE11`
+  again (it forgot the stored user key) and accepts the `0xFE12` public-key chunks.
+- **The first handshake (cmd 1) afterwards binds the device to whatever 32-char token it
+  carries.** A later handshake with a different token gets **silence** (no reply until
+  timeout), not status 1.
+- Re-binding to the same account works the same way: cmd 5, then cmd 1 with the old token →
+  status 0, and the cloud `GET /device-app/device/list` still lists the device.
+- `check-sn-info` reports `is_bind: true, token_list: []` ("device already bind to self") while
+  the device is bound to the requesting account.
 
 ### Recordings are end-to-end encrypted on the device
 
